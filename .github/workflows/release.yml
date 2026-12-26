@@ -1,0 +1,75 @@
+# Checks every push. A tag like v0.4.0 also publishes a release with one static
+# program for x86-64 Linux, its checksum and a signed note of where it was built.
+#
+# To check a download:
+#   sha256sum -c netpulse-x86_64-linux.tar.gz.sha256
+#   gh attestation verify netpulse-x86_64-linux.tar.gz -R akakrabz/netpulse
+name: release
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # The three below let GitHub sign the file, on tags only.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: the tag is the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - name: build one static program, as the Dockerfile does
+        run: |
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$target"
+          mkdir netpulse
+          cp "target/$target/release/netpulse" netpulse.service README.md LICENSE netpulse/
+          netpulse/netpulse --help >/dev/null
+          tar -czf netpulse-x86_64-linux.tar.gz netpulse
+          sha256sum netpulse-x86_64-linux.tar.gz > netpulse-x86_64-linux.tar.gz.sha256
+      - uses: actions/attest@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          subject-path: netpulse-x86_64-linux.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netpulse-x86_64-linux
+          path: netpulse-x86_64-linux.tar.gz*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: netpulse-x86_64-linux
+      # A draft first: with immutable releases on, nothing can be added once it is published.
+      - run: |
+          pre=; case "$TAG" in *-*) pre=--prerelease ;; esac
+          gh release create "$TAG" --draft --verify-tag $pre --title "netpulse ${TAG#v}" --generate-notes \
+            netpulse-x86_64-linux.tar.gz netpulse-x86_64-linux.tar.gz.sha256
+          gh release edit "$TAG" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}

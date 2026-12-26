@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>netpulse</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1><span class="app">netpulse@</span><span class="host" id="host">…</span><span class="cursor" aria-hidden="true"></span></h1>
+  <nav aria-label="Views">
+    <a href="#network" id="nav-network">network</a>
+    <a href="#traffic" id="nav-traffic">traffic</a>
+    <a href="#uptime" id="nav-uptime">uptime</a>
+  </nav>
+  <div class="rates" aria-label="Internet connection and current traffic of all network cards">
+    <a class="net" id="top-net" href="#uptime" hidden><i class="led"></i>internet <b id="top-net-text">–</b></a>
+    <span><i class="key in"></i>in <b id="top-in">–</b></span>
+    <span><i class="key out"></i>out <b id="top-out">–</b></span>
+  </div>
+  <div class="link" id="link" role="status"><i class="led"></i><span id="link-text">connecting</span></div>
+</header>
+
+<div id="banners"></div>
+
+<main>
+  <!-- ------------------------------------------------------ network -->
+  <section id="view-network" aria-label="Network map" hidden>
+    <div class="bar">
+      <label id="net-pick" hidden>network <select id="net"></select></label>
+      <button id="scan" class="go">sweep now</button>
+      <span class="dim" id="scan-state"></span>
+      <span class="progress" id="progress"><i></i></span>
+    </div>
+
+    <p class="panel notice" id="net-notice" hidden></p>
+
+    <div class="deck" id="deck">
+      <div class="panel scope">
+        <div class="scope-face" id="scope-face">
+          <div class="sweep" id="sweep"></div>
+          <svg id="scope" viewBox="0 0 640 640" role="img" aria-label="Map of devices"></svg>
+        </div>
+        <p class="caption" id="scope-caption"></p>
+      </div>
+      <div class="side">
+        <dl class="counts">
+          <div><dt>online</dt><dd id="n-online">–</dd></div>
+          <div><dt>offline</dt><dd id="n-offline">–</dd></div>
+          <div><dt>new, 24 h</dt><dd id="n-new">–</dd></div>
+        </dl>
+        <div class="panel" id="device" role="region" aria-label="Device" tabindex="-1" hidden></div>
+      </div>
+      <div class="log-cell">
+        <div class="panel log">
+          <h2>log</h2>
+          <ol id="log" tabindex="0" aria-label="Network events, newest first"></ol>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2>devices</h2>
+        <div class="seg" id="show" role="group" aria-label="Which devices to list">
+          <button data-v="all">all</button><button data-v="online">online</button>
+          <button data-v="offline">offline</button><button data-v="new">new</button>
+        </div>
+        <input id="filter" type="search" placeholder="filter by name, IP, MAC or vendor" aria-label="Filter devices" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="scroll">
+        <table id="devices">
+          <thead><tr></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="dim empty" id="devices-empty" hidden></p>
+    </div>
+
+    <div class="panel" id="v6" hidden>
+      <h2>seen by ipv6 only</h2>
+      <div class="scroll"><table id="v6-only"><thead><tr></tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------ traffic -->
+  <section id="view-traffic" aria-label="Traffic" hidden>
+    <div class="bar">
+      <label title="All network cards: without bridges, tunnels and containers, whose traffic crosses a card anyway">interface <select id="iface"></select></label>
+      <div class="seg" id="window" role="group" aria-label="Time window">
+        <button data-v="60">1 min</button><button data-v="300">5 min</button>
+        <button data-v="900">15 min</button><button data-v="3600">1 hour</button>
+      </div>
+      <div class="seg" id="unit" role="group" aria-label="Rate unit">
+        <button data-v="bits">bit/s</button><button data-v="bytes">byte/s</button>
+      </div>
+    </div>
+
+    <div class="tiles">
+      <div class="panel tile"><h2><i class="key in"></i>incoming</h2><p class="big" id="t-in">–</p><p class="dim" id="t-in-sub"></p></div>
+      <div class="panel tile"><h2><i class="key out"></i>outgoing</h2><p class="big" id="t-out">–</p><p class="dim" id="t-out-sub"></p></div>
+      <div class="panel tile"><h2>received</h2><p class="big" id="t-rx">–</p><p class="dim" id="t-rx-sub"></p></div>
+      <div class="panel tile"><h2>sent</h2><p class="big" id="t-tx">–</p><p class="dim" id="t-tx-sub"></p></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2 id="chart-title">rate</h2>
+        <div class="legend"><span><i class="key in"></i>incoming</span><span><i class="key out"></i>outgoing</span></div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="chart" class="chart" role="img" tabindex="0"></svg>
+        <div id="tip" class="tip" hidden></div>
+      </div>
+    </div>
+
+    <div class="panel" id="usage">
+      <div class="panel-head">
+        <h2 id="usage-title">usage</h2>
+        <div class="seg" id="usage-by" role="group" aria-label="What to list">
+          <button data-v="programs">programs</button><button data-v="hosts">hosts</button>
+        </div>
+        <div class="seg" id="usage-window" role="group" aria-label="Period">
+          <button data-v="today">today</button><button data-v="week">7 days</button>
+          <button data-v="month">30 days</button><button data-v="all">all time</button>
+        </div>
+        <input id="usage-filter" type="search" placeholder="filter" aria-label="Filter programs and hosts" autocomplete="off" spellcheck="false">
+        <span class="dim" id="usage-since"></span>
+      </div>
+      <p class="notice" id="usage-why" hidden></p>
+      <div class="lands dim" id="lands"></div>
+      <div class="scroll" id="programs-box"><table id="programs"><thead><tr></tr></thead><tbody></tbody></table></div>
+      <div class="scroll" id="hosts-box"><table id="hosts"><thead><tr></tr></thead><tbody></tbody></table></div>
+      <p class="dim empty" id="usage-empty" hidden></p>
+      <div class="more"><button class="quiet" id="usage-more" type="button" hidden></button><span class="dim" id="usage-live"></span></div>
+    </div>
+
+    <div class="panel">
+      <h2>interfaces</h2>
+      <div class="scroll">
+        <table id="ifaces"><thead><tr></tr></thead><tbody></tbody></table>
+      </div>
+      <p class="dim note">Counted from boot; peaks since netpulse started.</p>
+    </div>
+
+    <div class="pair">
+      <div class="panel">
+        <h2>tcp since netpulse started</h2>
+        <dl class="counts two">
+          <div><dt>open now</dt><dd id="c-est">–</dd></div>
+          <div><dt>accepted</dt><dd id="c-acc">–</dd></div>
+          <div><dt>opened from here</dt><dd id="c-opn">–</dd></div>
+          <div><dt>retransmitted</dt><dd id="c-ret">–</dd><p class="dim" id="c-ret-sub"></p></div>
+        </dl>
+      </div>
+      <div class="panel">
+        <h2>listening tcp ports</h2>
+        <div class="scroll"><table id="ports"><thead><tr></tr></thead><tbody></tbody></table></div>
+        <p class="dim empty" id="ports-empty" hidden>Nothing is listening.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------- uptime -->
+  <section id="view-uptime" aria-label="Uptime" hidden>
+    <p class="panel notice" id="up-notice" hidden></p>
+
+    <div class="tiles" id="up-tiles">
+      <div class="panel tile" id="up-now"><h2>internet</h2><p class="big" id="up-state">–</p><p class="dim" id="up-state-sub"></p></div>
+      <div class="panel tile"><h2>last 24 hours</h2><p class="big" id="up-day">–</p><p class="dim" id="up-day-sub" title="Only the time in which netpulse was watching counts"></p></div>
+      <div class="panel tile"><h2>last 7 days</h2><p class="big" id="up-week">–</p><p class="dim" id="up-week-sub" title="Only the time in which netpulse was watching counts"></p></div>
+      <div class="panel tile"><h2>all time</h2><p class="big" id="up-all">–</p><p class="dim" id="up-all-sub" title="Only the time in which netpulse was watching counts"></p></div>
+    </div>
+
+    <div class="panel" id="up-path-panel">
+      <h2>the way out</h2>
+      <ol class="path" id="up-path"></ol>
+    </div>
+
+    <div class="panel" id="speed">
+      <div class="panel-head">
+        <h2>speed test</h2>
+        <div class="seg" id="speed-what" role="group" aria-label="What to test">
+          <button data-v="all">everything</button><button data-v="packets">packet loss</button>
+          <button data-v="files">small files</button><button data-v="speed">speed</button>
+        </div>
+        <button id="speed-go" class="go" aria-describedby="speed-about">run test</button>
+      </div>
+      <p class="dim" id="speed-about"></p>
+      <div class="progress" id="speed-bar" role="progressbar" aria-label="Progress of the test" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+      <div class="speed-state">
+        <span id="speed-text" role="status"></span>
+        <span class="dim" id="speed-live"></span>
+      </div>
+      <div class="speed-results" id="speed-results" hidden>
+        <div class="scroll"><table id="speed-lines"><thead><tr></tr></thead><tbody></tbody></table></div>
+        <div class="scroll"><table id="speed-files"><thead><tr></tr></thead><tbody></tbody></table></div>
+      </div>
+      <p class="verdict" id="speed-verdict" role="status"><span id="speed-word"></span><span id="speed-why"></span></p>
+      <p class="dim note" id="speed-note"></p>
+      <details id="speed-past" hidden>
+        <summary>earlier tests</summary>
+        <div class="scroll"><table id="speeds"><thead><tr></tr></thead><tbody></tbody></table></div>
+      </details>
+    </div>
+
+    <div class="panel" id="up-chart-panel">
+      <div class="panel-head">
+        <h2>reply time</h2>
+        <div class="seg" id="up-window" role="group" aria-label="Time window">
+          <button data-v="60">1 min</button><button data-v="300">5 min</button>
+          <button data-v="900">15 min</button><button data-v="3600">1 hour</button>
+          <button data-v="21600">6 hours</button><button data-v="own">other</button>
+        </div>
+        <label class="own" id="up-window-own" hidden><input type="number" min="1" max="480" step="1" inputmode="numeric" aria-label="Minutes of reply times to show"> min</label>
+        <div class="legend"><span><i class="key wan"></i>internet</span><span><i class="key gw"></i>router</span><span><i class="key lost"></i>no answer</span></div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="up-chart" class="chart" role="img" tabindex="0"></svg>
+        <div id="up-tip" class="tip" hidden></div>
+      </div>
+      <p class="dim note" id="up-replies"></p>
+    </div>
+
+    <div class="panel" id="up-outages-panel">
+      <div class="panel-head">
+        <h2>outages</h2>
+        <div class="seg" id="up-period" role="group" aria-label="Period">
+          <button data-v="hour">1 hour</button><button data-v="6h">6 hours</button>
+          <button data-v="day">day</button><button data-v="week">week</button><button data-v="all">all time</button>
+          <button data-v="custom">other</button>
+        </div>
+        <label class="own" id="up-period-own" hidden><input type="number" min="1" max="2160" step="1" inputmode="numeric" aria-label="Hours of outages to show"> h</label>
+      </div>
+      <svg class="bars" id="up-bars" role="img" preserveAspectRatio="none"></svg>
+      <div class="bars-ends dim"><span id="up-from"></span><span>now</span></div>
+      <p id="up-blame"></p>
+      <div class="scroll"><table id="outages"><thead><tr></tr></thead><tbody></tbody></table></div>
+      <p class="dim empty" id="outages-empty" hidden></p>
+    </div>
+  </section>
+</main>
+
+<footer class="status">
+  <span id="foot-host"></span>
+  <span class="keys"><kbd>1</kbd> network <kbd>2</kbd> traffic <kbd>3</kbd> uptime <kbd>s</kbd> sweep <kbd>/</kbd> filter</span>
+  <span id="foot-time"></span>
+</footer>
+
+<noscript><p class="panel notice">netpulse needs JavaScript to show live data.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>

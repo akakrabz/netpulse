@@ -1,0 +1,23 @@
+[package]
+name = "netpulse"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Live traffic, uptime and ARP network map for Linux, in a single binary"
+license = "NCSA"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+httparse = "1"
+libc = "0.2"
+# The same one ureq uses, for reading the certificates and pages of devices.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

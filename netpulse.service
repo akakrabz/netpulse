@@ -1,0 +1,75 @@
+[Unit]
+Description=netpulse traffic, uptime and network dashboard
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/netpulse --bind 127.0.0.1:8080
+Restart=always
+RestartSec=2
+
+# A throwaway user with three privileges:
+#   CAP_NET_RAW          sending and receiving raw packets
+#   CAP_SYS_PTRACE       traffic per program: which connections a program has open
+#   CAP_DAC_READ_SEARCH  the same for the programs of other users
+# The last two are a lot of trust, since they allow reading any file. To do
+# without them, run `systemctl edit netpulse` and enter
+#   [Service]
+#   CapabilityBoundingSet=
+#   CapabilityBoundingSet=CAP_NET_RAW
+#   AmbientCapabilities=
+#   AmbientCapabilities=CAP_NET_RAW
+#   ExecStart=
+#   ExecStart=/usr/local/bin/netpulse --bind 127.0.0.1:8080 --no-programs
+DynamicUser=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# Devices, outages, speed tests and traffic totals, in /var/lib/netpulse
+StateDirectory=netpulse
+StateDirectoryMode=0700
+UMask=0077
+
+# To open it to other machines: put a password in /etc/netpulse/password
+# (chmod 600), then run `systemctl edit netpulse` and enter
+#   [Service]
+#   LoadCredential=password:/etc/netpulse/password
+#   ExecStart=
+#   ExecStart=/usr/local/bin/netpulse --bind 0.0.0.0:8080 --password-file %d/password
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Only what has CAP_SYS_PTRACE sees other programs.
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_PACKET AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# Looking into the memory and the files of other programs takes more than the
+# privileges above, and is not needed.
+SystemCallFilter=~process_vm_readv process_vm_writev kcmp name_to_handle_at userfaultfd
+# For giving privileges up.
+SystemCallFilter=capset
+SystemCallErrorNumber=EPERM
+TasksMax=256
+# So that trying every port of a silent device stays quick.
+LimitNOFILE=4096
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

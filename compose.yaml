@@ -1,0 +1,61 @@
+# netpulse in a container:
+#
+#   docker compose up -d            then open http://127.0.0.1:8080/
+#   docker compose up -d --build    after unpacking a new version
+#
+# To open it to other machines, write two lines into a file named .env next to
+# this one, or into the environment variables of the stack:
+#
+#   NETPULSE_BIND=0.0.0.0:8080
+#   NETPULSE_PASSWORD=your password
+#
+# If the netpulse service runs on this machine too, both want port 8080. Stop it
+# (sudo systemctl disable --now netpulse), or give this one another port:
+# NETPULSE_BIND=127.0.0.1:8081
+
+name: netpulse
+
+services:
+  netpulse:
+    build: .
+    image: netpulse
+    pull_policy: never            # built here, no registry has it
+    restart: unless-stopped
+
+    # The network it shows is that of this machine, not one of its own.
+    network_mode: host
+
+    environment:
+      NETPULSE_BIND: ${NETPULSE_BIND:-127.0.0.1:8080}
+      NETPULSE_PASSWORD:
+
+    volumes:
+      - netpulse:/var/lib/netpulse
+      # Days begin at midnight here, not in Greenwich.
+      - type: bind
+        source: /etc/localtime
+        target: /etc/localtime
+        read_only: true
+        bind: { create_host_path: false }
+
+    # Traffic per program has to look at the programs of this machine. That is a
+    # lot of trust: it could read any file. All of netpulse runs as root here, but
+    # only the part that looks at programs keeps the rights marked [programs].
+    # Of Docker's own files it reads config.v2.json, for names and labels only.
+    # To do without, delete the four lines that say [programs] and add:
+    # command: --no-programs
+    pid: host                     # [programs] see them at all
+    cap_drop: [ALL]
+    cap_add:
+      - NET_RAW                   # ARP, pings and counting packets
+      - SYS_PTRACE                # [programs] which connections a program has open
+      - DAC_READ_SEARCH           # [programs] the same for programs of other users
+    security_opt:
+      - no-new-privileges:true
+      - apparmor:unconfined       # [programs] Docker's own profile forbids it
+    read_only: true
+    mem_limit: 256m
+    pids_limit: 256
+
+volumes:
+  netpulse:
