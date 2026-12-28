@@ -1,6 +1,6 @@
-//! Is the internet there? Pings two well-known addresses and the router on the
-//! way to the first of them every second, and keeps a record of outages and of
-//! whose fault they were.
+//! Is the internet there? Pings two well-known addresses, the router on the way
+//! to the first of them and the provider's first router after it every second, and
+//! keeps a record of outages and of where the way was broken.
 //!
 //! A lost ping is not an outage: that takes several in a row, to both
 //! addresses, and a failed attempt to open a TCP connection as well, since some
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hops::{self, Hops};
 use crate::netif::Way;
 use crate::ping::PingSocket;
 use crate::util::{boottime, lock, now_ms, random_bytes, replace_file, set_aside};
@@ -47,6 +48,14 @@ const SETTLE_MS: u64 = 30_000;
 const LATE_MS: u64 = 5_000;
 /// Replies slower than this are counted as slow.
 const SLOW_MS: f32 = 100.0;
+/// A slow moment is one with this much, and half as much again, on top of the
+/// usual reply time. What is usual shows in at least this many seconds.
+const SLOW_MOMENT_MS: f32 = 30.0;
+const USUAL_SECS: u64 = 900;
+/// The provider's router leaves out some pings. After this many it is silent.
+const SILENT_PROVIDER: u32 = 10;
+/// The numbers of pings that go only as far as the provider begin with this bit.
+const TO_PROVIDER: u16 = 0x8000;
 
 /// Reply times are kept this long: eight hours, about a megabyte.
 const HISTORY_SECS: u64 = 8 * 3600;
@@ -90,7 +99,12 @@ enum Cause {
     Link,
     /// The router did not answer.
     Router,
-    /// The router answered, but nothing past it did.
+    /// The router answered, but the provider did not.
+    Provider,
+    /// The provider answered, but nothing past it did.
+    Internet,
+    /// The router answered, but nothing past it did, and the provider's part is
+    /// not known.
     Beyond,
     Unknown,
 }
@@ -103,6 +117,8 @@ struct Round {
     net: Option<f32>,
     /// The router's address and answer.
     router: Option<(Ipv4Addr, Option<f32>)>,
+    /// The provider's answer. `None` if nobody knows who that is.
+    provider: Option<Option<f32>>,
     /// There was no way to send anything.
     no_link: bool,
     /// A speed test fills the line, so silence proves nothing.
@@ -239,6 +255,52 @@ struct Sample {
     net: f32,
     /// NaN: no answer, or no router.
     router: f32,
+    /// As with the router.
+    provider: f32,
+}
+
+/// How many rounds of the trouble at hand point to each cause.
+#[derive(Default)]
+struct Blame {
+    link: u32,
+    router: u32,
+    provider: u32,
+    internet: u32,
+    beyond: u32,
+}
+
+impl Blame {
+    fn add(&mut self, cause: Cause) {
+        match cause {
+            Cause::Link => self.link += 1,
+            Cause::Router => self.router += 1,
+            Cause::Provider => self.provider += 1,
+            Cause::Internet => self.internet += 1,
+            Cause::Beyond => self.beyond += 1,
+            Cause::Unknown => {}
+        }
+    }
+
+    fn most(&self) -> Cause {
+        let near = self.link + self.router;
+        let far = self.provider + self.internet + self.beyond;
+        if near + far == 0 {
+            Cause::Unknown
+        } else if near > far {
+            if self.link > 0 {
+                Cause::Link
+            } else {
+                Cause::Router
+            }
+        } else if self.internet * 4 >= far {
+            // An answer of the provider proves more than a missing one.
+            Cause::Internet
+        } else if self.provider * 2 >= far {
+            Cause::Provider
+        } else {
+            Cause::Beyond
+        }
+    }
 }
 
 /// Something worth telling the system log.
@@ -264,10 +326,10 @@ struct Monitor {
     first_lost: Option<At>,
     answered: u32,
     first_answered: Option<At>,
-    /// How many rounds of the trouble at hand point to each cause.
-    link_rounds: u32,
-    router_rounds: u32,
-    beyond_rounds: u32,
+    blame: Blame,
+    /// Rounds with the internet there since the provider last answered. `None`: it
+    /// never has.
+    provider_silent: Option<u32>,
     /// The router we know, and whether it has ever answered a ping.
     router: Option<(Ipv4Addr, bool)>,
     /// What was broken in the last round, and since when.
@@ -294,9 +356,8 @@ impl Monitor {
             first_lost: None,
             answered: 0,
             first_answered: None,
-            link_rounds: 0,
-            router_rounds: 0,
-            beyond_rounds: 0,
+            blame: Blame::default(),
+            provider_silent: None,
             router: None,
             broken: None,
         }
@@ -328,9 +389,7 @@ impl Monitor {
         self.first_lost = None;
         self.answered = 0;
         self.first_answered = None;
-        self.link_rounds = 0;
-        self.router_rounds = 0;
-        self.beyond_rounds = 0;
+        self.blame = Blame::default();
         self.broken = None;
     }
 
@@ -368,31 +427,33 @@ impl Monitor {
     }
 
     fn cause_of(&mut self, r: &Round) -> Cause {
+        let mut router_answers = false;
         if let Some((ip, answer)) = r.router {
             let talks = self.router.is_some_and(|(known, t)| known == ip && t);
             self.router = Some((ip, talks || answer.is_some()));
-            if answer.is_some() {
-                return Cause::Beyond;
-            }
+            router_answers = answer.is_some();
+        }
+        let provider = r.provider.flatten();
+        if provider.is_some() {
+            self.provider_silent = Some(0);
+            return Cause::Internet;
+        }
+        if r.net.is_some() {
+            self.provider_silent = self.provider_silent.map(|n| n.saturating_add(1));
+        }
+        if router_answers {
+            let talks = self.provider_silent.is_some_and(|n| n < SILENT_PROVIDER);
+            return if talks && r.provider.is_some() {
+                Cause::Provider
+            } else {
+                Cause::Beyond
+            };
         }
         match self.router {
             _ if r.no_link => Cause::Link,
             // One that never answers pings tells us nothing by its silence.
             Some((_, true)) => Cause::Router,
             _ => Cause::Unknown,
-        }
-    }
-
-    fn cause(&self) -> Cause {
-        let near = self.link_rounds + self.router_rounds;
-        if near == 0 && self.beyond_rounds == 0 {
-            Cause::Unknown
-        } else if self.beyond_rounds >= near {
-            Cause::Beyond
-        } else if self.link_rounds > 0 {
-            Cause::Link
-        } else {
-            Cause::Router
         }
     }
 
@@ -403,6 +464,7 @@ impl Monitor {
             up: r.at.up,
             net: r.net.unwrap_or(f32::NAN),
             router: r.router.and_then(|(_, a)| a).unwrap_or(f32::NAN),
+            provider: r.provider.flatten().unwrap_or(f32::NAN),
         });
         let oldest = r.at.up.saturating_sub(HISTORY_SECS * 1000 + 5000);
         while self.history.front().is_some_and(|s| s.up < oldest) {
@@ -445,7 +507,7 @@ impl Monitor {
                 return None;
             }
             let end = self.first_answered.unwrap_or(r.at).wall;
-            let cause = self.cause();
+            let cause = self.blame.most();
             let o = self.open_outage()?;
             o.end = Some(end.max(o.start));
             o.cause = cause;
@@ -468,13 +530,8 @@ impl Monitor {
         if self.broken.is_none_or(|(c, _)| c != cause) {
             self.broken = Some((cause, r.at.up));
         }
-        match cause {
-            Cause::Link => self.link_rounds += 1,
-            Cause::Router => self.router_rounds += 1,
-            Cause::Beyond => self.beyond_rounds += 1,
-            Cause::Unknown => {}
-        }
-        let cause = self.cause();
+        self.blame.add(cause);
+        let cause = self.blame.most();
         if let Some(o) = self.open_outage() {
             o.cause = cause;
             return None;
@@ -522,8 +579,8 @@ struct Period {
 }
 
 /// One point of the chart: age in seconds, mean reply times of the internet
-/// and the router, lost rounds, slowest reply.
-type Point = (f64, Option<f32>, Option<f32>, u32, Option<f32>);
+/// and the router, lost rounds, slowest reply, mean reply time of the provider.
+type Point = (f64, Option<f32>, Option<f32>, u32, Option<f32>, Option<f32>);
 
 #[derive(Serialize, Default)]
 struct Replies {
@@ -532,6 +589,22 @@ struct Replies {
     slow: u32,
     mean: Option<f32>,
     worst: Option<f32>,
+}
+
+/// Replies of the internet that took much longer than usual, by who else was late
+/// at the same time.
+#[derive(Serialize, Default, Debug, PartialEq)]
+struct SlowMoments {
+    /// The router too.
+    router: u32,
+    /// The provider too, but not the router.
+    provider: u32,
+    /// Neither of them.
+    internet: u32,
+    /// Not the router, and the provider said nothing.
+    beyond: u32,
+    /// The router never answers.
+    unknown: u32,
 }
 
 #[derive(Serialize)]
@@ -546,12 +619,17 @@ struct Snapshot {
     note: Option<String>,
     targets: Vec<Target>,
     router: Option<Target>,
+    /// The provider's last answer.
+    provider: Option<f32>,
     /// The router answers pings at all.
     router_talks: bool,
     window: u64,
     step: u64,
     points: Vec<Point>,
     replies: Replies,
+    slow: SlowMoments,
+    /// Only if somebody looks at it.
+    way: Option<hops::Overview>,
     first: Option<u64>,
     periods: Vec<Period>,
     outages: Vec<Outage>,
@@ -565,6 +643,21 @@ struct Target {
 
 fn round1(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mean {
+    sum: f32,
+    count: u32,
+}
+
+impl Mean {
+    /// The mean with one more value.
+    fn with(&mut self, v: f32) -> Option<f32> {
+        self.sum += v;
+        self.count += 1;
+        Some(round1(self.sum / self.count as f32))
+    }
 }
 
 impl Monitor {
@@ -644,8 +737,7 @@ impl Monitor {
         let mut all = Replies::default();
         let mut sum_all = 0.0f64;
         let mut points: Vec<Point> = Vec::new();
-        // Sums of the point being filled: net, count, router, count.
-        let mut sums = (0.0f32, 0u32, 0.0f32, 0u32);
+        let mut means = [Mean::default(); 3];
         let mut bucket = None;
         for s in recent {
             // Single rounds are shown as they are. Longer steps begin at fixed
@@ -657,14 +749,14 @@ impl Monitor {
             };
             if bucket != Some(key) {
                 bucket = Some(key);
-                sums = (0.0, 0, 0.0, 0);
+                means = [Mean::default(); 3];
                 let end = if step == 1 {
                     s.up
                 } else {
                     (key + 1) * step * 1000
                 };
                 let age = now_up.saturating_sub(end) as f64 / 1000.0;
-                points.push((age, None, None, 0, None));
+                points.push((age, None, None, 0, None, None));
             }
             let Some(p) = points.last_mut() else {
                 continue;
@@ -674,23 +766,62 @@ impl Monitor {
                 p.3 += 1;
                 all.lost += 1;
             } else {
-                sums.0 += s.net;
-                sums.1 += 1;
-                p.1 = Some(round1(sums.0 / sums.1 as f32));
+                p.1 = means[0].with(s.net);
                 p.4 = Some(round1(p.4.map_or(s.net, |w| w.max(s.net))));
                 sum_all += f64::from(s.net);
                 all.worst = Some(round1(all.worst.map_or(s.net, |w| w.max(s.net))));
                 all.slow += u32::from(s.net > SLOW_MS);
             }
             if !s.router.is_nan() {
-                sums.2 += s.router;
-                sums.3 += 1;
-                p.2 = Some(round1(sums.2 / sums.3 as f32));
+                p.2 = means[1].with(s.router);
+            }
+            if !s.provider.is_nan() {
+                p.5 = means[2].with(s.provider);
             }
         }
         let good = all.rounds - all.lost;
         all.mean = (good > 0).then(|| round1((sum_all / f64::from(good)) as f32));
         (points, all)
+    }
+
+    /// Who else was late when the internet was? Pings show that, but not why.
+    fn slow_moments(&self, now_up: u64, window: u64) -> SlowMoments {
+        let within = |secs: u64| {
+            let from = now_up.saturating_sub(secs * 1000);
+            self.history.iter().filter(move |s| s.up >= from)
+        };
+        let usual = |of: fn(&Sample) -> f32| {
+            let mut times: Vec<f32> = within(window.max(USUAL_SECS))
+                .map(of)
+                .filter(|ms| !ms.is_nan())
+                .collect();
+            // Not the middle: trouble may last for more than half of the time.
+            let quarter = times.len() / 4;
+            (!times.is_empty()).then(|| *times.select_nth_unstable_by(quarter, f32::total_cmp).1)
+        };
+        let mut slow = SlowMoments::default();
+        let Some(net) = usual(|s| s.net) else {
+            return slow;
+        };
+        let (router, provider) = (usual(|s| s.router), usual(|s| s.provider));
+        for s in within(window) {
+            let more = s.net - net;
+            if s.net.is_nan() || more < SLOW_MOMENT_MS.max(net / 2.0) {
+                continue;
+            }
+            let late = |ms: f32, usual: Option<f32>| usual.map(|u| ms - u >= more / 2.0);
+            let who = match (late(s.router, router), late(s.provider, provider)) {
+                (None, _) => &mut slow.unknown,
+                // No answer within a second is late as well.
+                (Some(true), _) => &mut slow.router,
+                (Some(false), _) if s.router.is_nan() => &mut slow.router,
+                (Some(false), _) if s.provider.is_nan() => &mut slow.beyond,
+                (Some(false), Some(true)) => &mut slow.provider,
+                (Some(false), _) => &mut slow.internet,
+            };
+            *who += 1;
+        }
+        slow
     }
 
     /// Watched time since the last outage ended.
@@ -706,11 +837,13 @@ struct Shared {
     monitor: Monitor,
     targets: Vec<Target>,
     router: Option<Target>,
+    provider: Option<f32>,
     note: Option<String>,
 }
 
 pub struct Uptime {
     shared: Mutex<Shared>,
+    hops: Hops,
     file: Option<PathBuf>,
     saving: Mutex<()>,
 }
@@ -725,8 +858,10 @@ impl Uptime {
                 monitor: Monitor::new(rec),
                 targets: targets.collect(),
                 router: None,
+                provider: None,
                 note: None,
             }),
+            hops: Hops::default(),
             file,
             saving: Mutex::new(()),
         }
@@ -736,7 +871,12 @@ impl Uptime {
     /// `busy` is set while a speed test runs.
     pub fn run(&self, busy: &AtomicBool) {
         let (save, wanted) = mpsc::sync_channel(1);
+        let target = lock(&self.shared).targets.first().map(|t| t.ip);
         thread::scope(|scope| {
+            if let Some(target) = target {
+                scope.spawn(move || self.hops.run(target));
+                scope.spawn(|| self.hops.find_names());
+            }
             // Apart from the pings: a disk that has to wake up would look as if
             // this machine had slept.
             scope.spawn(move || {
@@ -779,14 +919,23 @@ impl Uptime {
             let began = Instant::now();
             let at = At::now();
             let late = at.up.saturating_sub(planned) > LATE_MS;
-            seq = seq.wrapping_add(1);
+            seq = seq.wrapping_add(1) % TO_PROVIDER;
             let tcp = quiet || sock.is_none();
-            let got = ask(sock.as_ref(), &targets, seq, tcp, &earlier);
+            let provider = self.hops.provider();
+            let got = ask(sock.as_ref(), &targets, provider, seq, tcp, &earlier);
             earlier.push((seq, began));
             earlier.retain(|(_, sent)| sent.elapsed() < STILL_LISTENING);
             quiet = !got.pinged;
             if got.blocked {
                 note = Some("A firewall on this machine does not let pings out.".into());
+            }
+            if let Some(target) = targets.first() {
+                let round = hops::Round {
+                    router: got.router,
+                    provider: provider.zip(got.provider),
+                    target: got.targets.first().copied().flatten(),
+                };
+                self.hops.note(&round, *target);
             }
 
             let (news, pause, down) = {
@@ -795,6 +944,8 @@ impl Uptime {
                     t.ms = *ms;
                 }
                 s.router = got.router.map(|(ip, ms)| Target { ip, ms });
+                let provider = got.provider.map(|p| p.map(|(_, ms)| ms));
+                s.provider = provider.flatten();
                 s.note.clone_from(&note);
                 if late {
                     s.monitor.interrupted();
@@ -803,6 +954,7 @@ impl Uptime {
                     at,
                     net: got.targets.iter().flatten().copied().reduce(f32::min),
                     router: got.router,
+                    provider,
                     no_link: got.no_link,
                     busy: busy.load(Ordering::Relaxed),
                     late: got.late,
@@ -847,7 +999,16 @@ impl Uptime {
     /// `east`: how many minutes the viewer is ahead of UTC.
     ///
     /// `hours`: the length of the outage period "custom".
-    pub fn snapshot(&self, window: u64, hours: u64, east: i32) -> serde_json::Result<Vec<u8>> {
+    ///
+    /// `way`: somebody looks at the way to the internet.
+    pub fn snapshot(
+        &self,
+        window: u64,
+        hours: u64,
+        east: i32,
+        way: bool,
+    ) -> serde_json::Result<Vec<u8>> {
+        let way = way.then(|| self.hops.overview());
         let window = window.clamp(30, HISTORY_SECS);
         let step = window.div_ceil(MAX_POINTS);
         let s = lock(&self.shared);
@@ -875,11 +1036,14 @@ impl Uptime {
             note: s.note.clone(),
             targets: s.targets.clone(),
             router: s.router,
+            provider: s.provider,
             router_talks: m.router.is_some_and(|(_, t)| t),
             window,
             step,
             points,
             replies,
+            slow: m.slow_moments(at.up, window),
+            way,
             first: m.rec.first,
             periods: ["hour", "6h", "day", "week", "all", "custom"]
                 .map(|p| m.period(p, hours, now, i64::from(east) * 60_000))
@@ -893,6 +1057,8 @@ fn describe(c: Cause) -> &'static str {
     match c {
         Cause::Link => "this machine has no network connection",
         Cause::Router => "the router does not answer",
+        Cause::Provider => "the router answers, the provider does not",
+        Cause::Internet => "the provider answers, nothing past it does",
         Cause::Beyond => "the router answers, nothing past it does",
         Cause::Unknown => "cause unknown",
     }
@@ -901,6 +1067,8 @@ fn describe(c: Cause) -> &'static str {
 struct Answers {
     targets: Vec<Option<f32>>,
     router: Option<(Ipv4Addr, Option<f32>)>,
+    /// Who answered for the provider. `None` if it was not asked.
+    provider: Option<Option<(Ipv4Addr, f32)>>,
     no_link: bool,
     /// Some target answered a ping, not only a TCP connection.
     pinged: bool,
@@ -911,9 +1079,12 @@ struct Answers {
 
 /// Asks everybody at once and waits up to `TIMEOUT` for the answers. Answers of
 /// the internet to `earlier` rounds, the latest of them last, still count.
+///
+/// The provider is so many hops away, on the way to the first target.
 fn ask(
     sock: Option<&PingSocket>,
     targets: &[Ipv4Addr],
+    provider: Option<u8>,
     seq: u16,
     tcp: bool,
     earlier: &[(u16, Instant)],
@@ -927,6 +1098,7 @@ fn ask(
     let mut answers: Vec<Option<f32>> = vec![None; everyone.len()];
     let (mut blocked, mut unreachable) = (false, 0);
     let mut late = Vec::new();
+    let mut from_provider = None;
 
     let connections = thread::scope(|scope| {
         let began = Instant::now();
@@ -947,14 +1119,30 @@ fn ask(
                     }
                 }
             }
-            while answers.iter().any(Option::is_none) {
+            let asked_provider = provider.zip(targets.first());
+            let sent_provider = Instant::now();
+            if let Some((ttl, target)) = asked_provider {
+                let _ = sock.send_as_far_as(ttl, *target, seq | TO_PROVIDER);
+            }
+            while answers.iter().any(Option::is_none)
+                || (asked_provider.is_some() && from_provider.is_none())
+            {
                 let left = TIMEOUT.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
-                let Some((from, n)) = sock.recv(left.max(Duration::from_millis(1))) else {
+                let Some(answer) = sock.recv(left.max(Duration::from_millis(1))) else {
                     continue;
                 };
+                let (from, n) = (answer.from, answer.seq);
+                if n == seq | TO_PROVIDER && from_provider.is_none() {
+                    let ms = sent_provider.elapsed().as_secs_f32() * 1000.0;
+                    from_provider = Some((from, ms));
+                }
+                // Such a report about any other ping means that it went in circles.
+                if answer.expired || n & TO_PROVIDER != 0 {
+                    continue;
+                }
                 if n != seq && targets.contains(&from) {
                     let ago = earlier.iter().rev().position(|(s, _)| *s == n);
                     late.extend(ago.map(|i| {
@@ -986,6 +1174,7 @@ fn ask(
     Answers {
         targets: answers,
         router,
+        provider: provider.filter(|_| sock.is_some()).map(|_| from_provider),
         no_link: unreachable == targets.len() || (sock.is_none() && way == Way::None),
         pinged: pinged || !late.is_empty(),
         blocked,
@@ -1039,6 +1228,10 @@ mod tests {
         Good,
         /// The provider.
         Isp,
+        /// The provider's line.
+        Dsl,
+        /// Something past the provider.
+        Far,
         /// The router.
         Router,
         /// The cable.
@@ -1075,9 +1268,14 @@ mod tests {
                     at: self.at,
                     net: matches!(net, Good).then_some(18.0),
                     router: match net {
-                        Good | Isp => Some((ROUTER, Some(1.5))),
+                        Good | Isp | Dsl | Far => Some((ROUTER, Some(1.5))),
                         Router => Some((ROUTER, None)),
                         Link => None,
+                    },
+                    provider: match net {
+                        Isp => None,
+                        Good | Far => Some(Some(8.0)),
+                        Dsl | Router | Link => Some(None),
                     },
                     no_link: matches!(net, Link),
                     busy: false,
@@ -1112,6 +1310,8 @@ mod tests {
     fn an_outage_has_the_right_times_and_cause() {
         for (net, cause) in [
             (Isp, Cause::Beyond),
+            (Dsl, Cause::Provider),
+            (Far, Cause::Internet),
             (Router, Cause::Router),
             (Link, Cause::Link),
         ] {
@@ -1152,6 +1352,7 @@ mod tests {
                 at: w.at,
                 net: None,
                 router: Some((ROUTER, None)),
+                provider: None,
                 no_link: false,
                 busy: true,
                 late: Vec::new(),
@@ -1172,6 +1373,7 @@ mod tests {
                 at: w.at,
                 net: None,
                 router: Some((ROUTER, Some(1.5))),
+                provider: None,
                 no_link: false,
                 busy: true,
                 late: Vec::new(),
@@ -1233,6 +1435,7 @@ mod tests {
                 at: w.at,
                 net: None,
                 router: Some((ROUTER, Some(1.5))),
+                provider: None,
                 no_link: false,
                 busy: false,
                 late: if i < 2 { vec![] } else { vec![(2, 2500.0)] },
@@ -1302,6 +1505,7 @@ mod tests {
                     at: w.at,
                     net,
                     router: Some((ROUTER, None)),
+                    provider: None,
                     no_link: false,
                     busy: false,
                     late: Vec::new(),
@@ -1313,6 +1517,93 @@ mod tests {
         round(Some(9.0), 10);
         round(None, 10);
         assert_eq!(w.outages()[0].2, Cause::Unknown);
+    }
+
+    /// A round in which the router and, unless `None`, the internet and the
+    /// provider answer.
+    fn round_with(at: At, net: Option<f32>, router: Option<f32>, provider: Option<f32>) -> Round {
+        Round {
+            at,
+            net,
+            router: Some((ROUTER, router)),
+            provider: Some(provider),
+            no_link: false,
+            busy: false,
+            late: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_provider_that_leaves_out_pings_is_not_blamed_for_it() {
+        // Every third ping of an outage beyond it is answered.
+        let mut w = World::new();
+        w.run(10, Good);
+        for i in 0..30 {
+            let provider = (i % 3 == 0).then_some(8.0);
+            w.m.round(&round_with(w.at, None, Some(1.5), provider));
+            w.skip(1000);
+        }
+        assert_eq!(w.outages()[0].2, Cause::Internet);
+
+        // It had fallen silent long before the outage.
+        let mut w = World::new();
+        w.run(10, Good);
+        for i in 0..60 {
+            let net = (i < 30).then_some(18.0);
+            w.m.round(&round_with(w.at, net, Some(1.5), None));
+            w.skip(1000);
+        }
+        assert_eq!(w.outages()[0].2, Cause::Beyond);
+    }
+
+    #[test]
+    fn records_from_before_the_provider_was_known_are_read() {
+        let old = r#"{"version":1,"first":1000,"watched":[{"start":1000,"end":90000}],
+            "outages":[{"start":5000,"end":9000,"cause":"beyond","cut":false},
+                       {"start":20000,"end":29000,"cause":"router"}],
+            "older":{"watched":0,"down":0,"outages":0,"longest":0}}"#;
+        let rec: Record = serde_json::from_str(old).unwrap();
+        let causes: Vec<Cause> = rec.outages.iter().map(|o| o.cause).collect();
+        assert_eq!(causes, [Cause::Beyond, Cause::Router]);
+    }
+
+    #[test]
+    fn slow_moments_are_told_apart_by_who_else_was_late() {
+        let mut w = World::new();
+        w.run(120, Good); // 18 ms, provider 8 ms, router 1.5 ms
+        for (net, router, provider) in [
+            (Some(118.0), Some(101.0), Some(108.0)),
+            (Some(1500.0), None, None),
+            (Some(118.0), Some(1.6), Some(108.0)),
+            (Some(118.0), Some(1.6), Some(9.0)),
+            (Some(118.0), Some(1.6), None),
+            // Not slow enough, only the provider, and lost.
+            (Some(40.0), Some(20.0), Some(30.0)),
+            (Some(18.0), Some(1.5), Some(300.0)),
+            (None, Some(1.5), None),
+        ] {
+            w.m.round(&round_with(w.at, net, router, provider));
+            w.skip(1000);
+        }
+        let slow = w.m.slow_moments(w.at.up, 60);
+        let expected = SlowMoments {
+            router: 2,
+            provider: 1,
+            internet: 1,
+            beyond: 1,
+            unknown: 0,
+        };
+        assert_eq!(slow, expected);
+        assert_eq!(
+            w.m.slow_moments(w.at.up + 100_000, 60),
+            SlowMoments::default()
+        );
+        // The points carry the provider's line.
+        let (points, _) = w.m.points(w.at.up, 60, 1);
+        assert_eq!(points[points.len() - 3].5, Some(30.0));
+        assert!(points
+            .last()
+            .is_some_and(|p| p.5.is_none() && p.2 == Some(1.5)));
     }
 
     #[test]
@@ -1457,6 +1748,7 @@ mod tests {
             at: w.at,
             net: Some(400.0),
             router: None,
+            provider: None,
             no_link: false,
             busy: false,
             late: Vec::new(),

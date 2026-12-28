@@ -13,14 +13,10 @@ dashboard for your Linux machine, in one Rust binary.
 | | |
 |---|---|
 | ![The network map](docs/img/network-real.png) **Network**: every device, closer means faster | ![Alarms](docs/img/alarms.png) **Alarms**: somebody poses as the router, two devices use one address |
-| ![One device up close](docs/img/device.png) **One device**: what it is and which ports are open | ![Uptime and the speed test](docs/img/uptime-real.png) **Uptime**: every outage, whose fault it was, and a speed test |
+| ![One device up close](docs/img/device.png) **One device**: what it is and which ports are open | ![Uptime and the speed test](docs/img/uptime.png) **Uptime**: every outage, where the way was broken, and a speed test |
 | ![During an outage](docs/img/outage.png) **An outage**, while it happens | ![On a phone](docs/img/phone.png) **On a phone** |
 
-![A lag spike: the router and the internet both answer late for ten seconds](docs/img/lag-spike.png)
-
-**A lag spike**, caught as it happened: the router itself answered late, so the fault was inside the house.
-
-<sub>Network, Uptime and the lag spike: a real home network, with names and addresses replaced. The other pictures: a pretend network made with [fakelan](#development), with made-up history and traffic.</sub>
+<sub>Network: a real home network, with names and addresses replaced. The other pictures: pretend networks, with made-up history and traffic.</sub>
 
 ## Install
 
@@ -100,21 +96,42 @@ all time, and the hosts it talks to. Hosts are kept for 90 days, totals for good
 
 ## Uptime
 
-Every second it pings 1.1.1.1 (Cloudflare), 8.8.8.8 (Google) and the router on the
-way there. Choose other addresses with `--ping IP`, which can be repeated.
+Every second it pings 1.1.1.1 (Cloudflare), 8.8.8.8 (Google), the router and the
+provider's first router after it. Choose other addresses with `--ping IP`, which can be
+repeated. That splits the way into three stretches, which have the same names everywhere:
+
+| Stretch | What it is |
+|---|---|
+| this PC → router | the cable or Wi-Fi in the house, and the router |
+| router → provider | the modem and the provider's line |
+| provider → internet | the rest, up to 1.1.1.1 |
 
 - An outage begins when no address answers three times in a row, and lasts from the
   first missing answer to the next one that arrives. A shorter gap counts as lost
   pings and not as an outage.
 - During an outage it tries less often the longer it lasts, up to every 5 seconds. The
   recorded length is right to within about a tenth.
-- A late answer still counts: a clogged line is slow, not down. Over 100 ms is slow.
-- If the router answers and the internet does not, the fault is past the router. If the
-  router does not answer either, look at the cable, the Wi-Fi or the router.
+- A late answer still counts: a clogged connection is slow, not down. Over 100 ms is slow.
+- The first stretch whose far end does not answer is the broken one. If the provider's
+  router is not known, it only says "past the router".
 - Time in which netpulse was not running or the machine slept counts neither way.
-- A speed test that fills the line can cost pings, so those alone are no outage. If
+- A speed test that fills the connection can cost pings, so those alone are no outage. If
   nothing at all moves any more, the test stops and it is one.
 - On a network that blocks pings it opens TCP connections to port 443 instead.
+
+**The hops.** netpulse finds the routers on the way as traceroute does: a ping may pass only
+so many of them, and the one where that number runs out reports it. It looks at the start,
+every 5 minutes, and when the provider falls silent, another router answers or an outage
+ends. "show all hops" lists them.
+
+- Routers answer such pings when they have time. A slow or lossy hop means nothing if the
+  hops after it are fine, so a stretch counts as slow or lossy only if all later hops show it.
+- A hop that never answers is shown as "no answer" and is no fault.
+- Through a VPN you see the hops after its far end, and not the provider.
+- Names come from your DNS server, and only while you look.
+
+All pings together are 8 small packets and about 330 bytes a second, or 29 MB a day. While
+the page is open, every further hop is pinged every 5 seconds: about 20 bytes a second each.
 
 Details of outages are kept for 90 days; older ones stay in the all-time figures.
 
@@ -124,7 +141,7 @@ Details of outages are kept for 90 days; older ones stay in the all-time figures
 |---|---|---|---|
 | packet loss | 600 pings and 600 small UDP packets to the internet, 600 pings to the router | 7 s | under 1 MB |
 | small files | 20 downloads and 20 uploads of 100 kB, one after the other | up to 10 s | 4 MB |
-| speed | download, then upload, as fast as the line goes, with loss and jitter meanwhile | 18 s | about 1.2 GB on a fast line |
+| speed | download, then upload, as fast as the connection goes, with loss and jitter meanwhile | 18 s | about 1.2 GB on a fast one |
 | everything | all of these | 35 s | the same |
 
 The packets to the internet go to the first `--ping` address, as pings and as DNS

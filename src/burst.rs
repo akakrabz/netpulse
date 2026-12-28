@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ping::PingSocket;
+use crate::ping::{Answer, PingSocket};
 use crate::util::random_bytes;
 
 /// How long answers may take after the last packet went out. A clogged line gets
@@ -387,7 +387,8 @@ impl Wire {
         match self {
             Wire::Ping { sock, to } => {
                 let got = sock.try_recv()?;
-                Ok(got.filter(|(from, _)| from == to).map(|(_, n)| n))
+                let answers = |a: &Answer| a.from == *to && !a.expired;
+                Ok(got.filter(answers).map(|a| a.seq))
             }
             Wire::Dns { sock, id, .. } => {
                 let mut buf = [0u8; 512];

@@ -1,5 +1,9 @@
-# Send only what the build needs.
+# Only what the build needs. The Dockerfile copies nothing else either.
 *
 !Cargo.toml
 !Cargo.lock
-!src
+!src/**/*.rs
+!src/web/*.css
+!src/web/*.html
+!src/web/*.js
+!src/web/*.svg

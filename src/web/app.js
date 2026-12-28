@@ -93,6 +93,9 @@ class Table {
   }
 }
 
+/// A box around what counts as trouble.
+const flagged = ([v, bad]) => bad ? h("span", { class: "flag" }, v) : v;
+
 /// Null is "none" and goes last whichever way the list is sorted.
 function sorted(list, by, down, tie) {
   return list.sort((a, b) => {
@@ -1254,10 +1257,18 @@ let upMinutes = within(store("upMinutes"), 1, 480, 120);       // the window nam
 let upPeriod = ["hour", "6h", "day", "week", "all", "custom"].includes(store("upPeriod")) ? store("upPeriod") : "day";
 let upHours = within(store("upHours"), 1, 2160, 8);            // the period named "other"
 
+/// The stretches of the way out, which have the same names everywhere.
+const WAY = {
+  router: { name: "this PC → router", what: "cable, Wi-Fi or the router itself" },
+  provider: { name: "router → provider", what: "the modem or the provider's line" },
+  internet: { name: "provider → internet", what: "the provider's network or further out" },
+};
 const CAUSES = {
+  link: `${WAY.router.name}, no connection`,
+  router: `${WAY.router.name}, router did not answer`,
+  provider: `${WAY.provider.name}, provider did not answer`,
+  internet: `${WAY.internet.name}, nothing further answered`,
   beyond: "past the router",
-  router: "router did not answer",
-  link: "this machine was cut off",
   unknown: "unknown",
 };
 
@@ -1317,26 +1328,88 @@ function drawUptime() {
   drawOutages(d);
 }
 
-/// The chain from here to the internet, with the broken link in red.
+/// The stretch that is broken right now, if nothing on the internet answers.
+function brokenAt(d, provider) {
+  if (d.targets.some(t => t.ms !== null)) return null;
+  if (d.router ? d.router.ms === null && d.router_talks : d.cause === "link") return "router";
+  // The provider's router leaves out a ping now and then.
+  return provider && d.provider === null && d.cause !== "internet" ? "provider" : "internet";
+}
+
+const added = v => v == null ? "" : v < 0.005 ? "+0 ms" : `+${ms(v)}`;
+/// The hops at the end of the named stretches, with what all hops since the one
+/// before add.
+function stretches(way) {
+  const ends = {};
+  let adds = null, warn = [];
+  for (const x of [...way.hops, way.target]) {
+    if (x.adds != null) adds = (adds || 0) + x.adds;
+    if (x.slow || x.lossy) warn.push(x);
+    if (!x.role) continue;
+    // What a tunnel adds to the router's part cannot be told apart.
+    ends[x.role] = { ...x, adds: way.tunnel ? null : adds, warn: warn.length > 0, lossy: warn.find(w => w.lossy) };
+    [adds, warn] = [null, []];
+  }
+  return ends;
+}
+
+/// The way from here to the internet, each stretch with what it adds.
 function drawPath(d) {
-  const here = traffic ? traffic.hostname : "this machine";
-  const online = d.targets.some(t => t.ms !== null);
-  const router = d.router;
-  const routerOk = router && router.ms !== null;
-  const silent = router && !routerOk && !d.router_talks;
-  const hop = (name, v, kind) => h("span", { class: "hop " + kind }, name, h("b", {}, v));
-  const wire = ok => h("span", { class: ok ? "wire" : "wire bad", "aria-hidden": "true" }, ok ? "────" : "─ ✕ ─");
-  const items = [h("li", {}, h("span", { class: "hop ok" }, here))];
-  if (router) {
-    items.push(h("li", {}, wire(routerOk || online || silent),
-      hop(`router ${router.ip}`, routerOk ? ms(router.ms) : silent ? "ignores pings" : "no answer", routerOk ? "ok" : silent || online ? "" : "bad")));
-  } else if (!online) items.push(h("li", {}, wire(false), hop("router", "none", "bad")));
-  d.targets.forEach((t, i) => items.push(h("li", {}, i ? h("span", { class: "wire dim", "aria-hidden": "true" }, "or") : wire(online),
-    hop(t.ip, t.ms === null ? "no answer" : ms(t.ms), t.ms !== null ? "ok" : online ? "" : "bad"))));
-  const key = items.map(i => i.textContent + i.innerHTML.length).join();
-  if ($("up-path").dataset.key === key) return;
-  $("up-path").dataset.key = key;
-  $("up-path").replaceChildren(...items);
+  const way = d.way || { hops: [], target: {} };
+  const ends = stretches(way), provider = ends.provider, broken = brokenAt(d, provider);
+  let cut = false;               // no box after the broken stretch is green
+  const box = (title, v, ip, name) => h("span", { class: `hop ${v !== null ? "ok" : cut ? "bad" : ""}` },
+    h("span", {}, title, v === undefined ? null : h("b", {}, v === null ? "no answer" : ms(v))), h("small", { title: name }, [ip, name].filter(Boolean).join(" ")));
+  const stretch = (key, label) => {
+    // Nobody can tell what is past the broken one.
+    const bad = broken === key, x = !cut && ends[key] || {}, kind = bad ? "bad" : cut ? "off" : x.warn ? "warn" : "";
+    cut = cut || bad;
+    return h("span", { class: `wire ${kind}`, title: WAY[key].what }, h("small", {}, label), h("i", { "aria-hidden": "true" }, bad ? "✕" : ""),
+      h("small", {}, bad ? "broken" : [added(x.adds), x.lossy ? `${percentLost(x.lossy)} lost` : ""].filter(Boolean).join(", ") || "\u00a0"));
+  };
+  const items = [h("li", {}, box("this PC", undefined, traffic ? traffic.hostname : ""))];
+  if (d.router || broken === "router") {
+    const { ip = "", ms: v = null } = d.router || {};
+    items.push(h("li", {}, stretch("router", WAY.router.name), box("router", v === null && !cut && !d.router_talks ? undefined : v, ip, v === null && !cut ? "ignores pings" : ends.router && ends.router.name)));
+  }
+  if (provider) items.push(h("li", {}, stretch("provider", d.router ? WAY.provider.name : "this PC → provider"), box("provider", d.provider, provider.ip, provider.name)));
+  const last = stretch("internet", provider ? WAY.internet.name : d.router ? "router → internet" : "this PC → internet");
+  items.push(h("li", {}, last, ...d.targets.flatMap((t, i) => [i ? h("span", { class: "dim or" }, "or") : null, box("internet", t.ms, t.ip)])));
+  const key = items.map(i => i.outerHTML).join("");
+  if ($("up-path").dataset.key !== key) {
+    $("up-path").dataset.key = key;
+    $("up-path").replaceChildren(...items);
+  }
+  drawHops(d, way);
+}
+
+const hopsTable = new Table("hops", [
+  { title: "hop", num: true, class: "whole", value: x => x.n },
+  { title: "address", class: "wrap", value: x => [x.ip, x.also, x.name, x.role], node: ([ip, also, name, role]) => [
+    ip ? h("span", {}, ip) : h("span", { class: "dim" }, "no answer"), " ", role && h("span", { class: "tag" }, role),
+    // On a phone long names break after a dot.
+    name && h("span", { class: "hop-name dim" }, ...name.split(/(?<=\.)/).flatMap(part => [part, h("wbr")])),
+    also && also.length ? h("span", { class: "hop-name dim" }, `in turns with ${also.join(", ")}`) : null] },
+  { title: "reply", num: true, class: "whole", value: x => took(x.ms) },
+  { title: "lost", num: true, value: x => [lostOf(x), x.lossy], node: flagged },
+  { title: "adds", num: true, class: "whole", value: x => [added(x.adds) || "–", x.slow], node: flagged },
+], { key: x => x.key });
+let allHops = false;
+
+function drawHops(d, way) {
+  const n = way.hops.length + 1;
+  const none = !way.reached && way.hops.length < 2;
+  $("hops-more").hidden = none;
+  $("hops-more").setAttribute("aria-expanded", String(allHops));
+  text($("hops-more"), allHops ? "hide the hops" : way.reached ? `show all ${n} hops` : "show the hops");
+  $("hops-box").hidden = !allHops || none;
+  const provider = way.hops.find(x => x.role === "provider");
+  text($("way-note"), way.tunnel ? "The way leads through a VPN: its hops are those after the far end of it, and the provider stays hidden."
+    : provider && /^(192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(provider.ip) ? `${provider.ip} is a private address: it may be a modem or a second router in the house.` : "");
+  if (!allHops) return;
+  hopsTable.update([...way.hops.map((x, i) => ({ ...x, key: i, n: i + 1 })), { ...way.target, key: "end", ip: d.targets[0].ip, n: way.reached ? n : "–" }]);
+  text($("hops-note"), `Of the last ${way.minutes} minutes. Routers answer these pings when they have time, so a slow or lossy hop means nothing if the hops after it are fine. That is why "adds" counts only what all later hops show too.`
+    + (way.reached ? "" : " The last hops may be missing: the end of the way did not answer."));
 }
 
 /// The date of a bar that is a day long. Its middle tells it, because the bars
@@ -1367,12 +1440,9 @@ function drawOutages(d) {
   const since = p.span == null ? 0 : d.now - p.span;
   const list = d.outages.filter(o => (o.end ?? d.now) > since);
   const by = c => list.filter(o => o.cause === c).length;
-  const near = by("router") + by("link"), far = by("beyond");
-  text($("up-blame"), !list.length || !(near + far) ? "" : [
-    far ? `${far} past the router: the modem, the provider or their network` : "",
-    near ? `${near} between this machine and the router: cable, Wi-Fi or the router itself` : "",
-    by("unknown") ? `${by("unknown")} unclear` : "",
-  ].filter(Boolean).join(" · "));
+  const found = [[WAY.router, by("router") + by("link")], [WAY.provider, by("provider")], [WAY.internet, by("internet")],
+    [{ name: "past the router", what: "the modem, the provider or further out" }, by("beyond")]].filter(([, n]) => n);
+  text($("up-blame"), !found.length ? "" : [...found.map(([x, n]) => `${n}× ${x.name} (${x.what})`), by("unknown") ? `${by("unknown")}× unclear` : ""].filter(Boolean).join(" · "));
   outagesTable.update(list);
   const more = p.outages - list.length;
   $("outages-empty").hidden = list.length > 0 && more <= 0;
@@ -1393,7 +1463,8 @@ function drawReplies() {
   const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p10;
   const top = Math.ceil(peak / step - 1e-9) * step;
   const X = age => m.l + pw * (1 - Math.min(age, d.window) / d.window);
-  const Y = v => m.t + ph * (1 - v / top);
+  // The provider's router may take its time for a ping. That does not set the scale.
+  const Y = v => m.t + ph * (1 - Math.min(v, top) / top);
 
   const kids = [];
   for (let v = 0; v <= top + step / 2; v += step) {
@@ -1417,7 +1488,7 @@ function drawReplies() {
     return `${joins ? "L" : "M"}${X(p[0]).toFixed(1)} ${Y(p[k]).toFixed(1)}${alone ? "h0.1" : ""}`;
   }).join("");
   const lost = pts.filter(p => p[3]).map(p => `M${X(p[0]).toFixed(1)} ${m.t + ph}v-9`).join("");
-  if (pts.length) kids.push(s("path", { class: "line gw", d: path(2) }), s("path", { class: "line wan", d: path(1) }), s("path", { class: "lost", d: lost }));
+  if (pts.length) kids.push(s("path", { class: "line gw", d: path(2) }), s("path", { class: "line isp", d: path(5) }), s("path", { class: "line wan", d: path(1) }), s("path", { class: "lost", d: lost }));
   else kids.push(s("text", { x: m.l + pw / 2, y: m.t + ph / 2, "text-anchor": "middle" }, "collecting data…"));
   const parts = pw < 420 ? 2 : 4;
   for (let k = 0; k <= parts; k++) {
@@ -1433,9 +1504,24 @@ function drawReplies() {
   const says = !r.rounds ? "" : r.mean === null ? `None of ${count(r.rounds)} pings was answered.`
     : `${count(r.rounds)} pings: mean ${ms(r.mean)}, slowest ${ms(r.worst)}${r.slow ? `, ${count(r.slow)} slower than 100 ms` : ""}, ${r.lost ? `${count(r.lost)} lost (${(100 * r.lost / r.rounds).toFixed(1)} %)` : "none lost"}.`;
   text($("up-replies"), says);
-  if (document.activeElement !== svg) svg.setAttribute("aria-label", `Reply time of the internet and the router. ${says} Arrow keys read single points.`);
+  const slow = slowReplies(d.slow);
+  text($("up-slow"), slow);
+  if (document.activeElement !== svg) svg.setAttribute("aria-label", `Reply time of the internet, the provider and the router. ${says} ${slow} Arrow keys read single points.`);
   upPlot = { m, ph, W, X, Y };
   drawUpCursor();
+}
+
+/// Where slow replies were held up, as far as pings can tell.
+function slowReplies(slow) {
+  const found = [
+    [slow.router, "the router was late too, so the delay is between this PC and the router, or in the PC or the router itself"],
+    [slow.provider, "the router answered in time and the provider late, so the delay is between router and provider"],
+    [slow.internet, "router and provider answered in time, so the delay is past the provider"],
+    [slow.beyond, "the router answered in time, so the delay is past the router"],
+    [slow.unknown, "the router answers no pings, so nobody can tell where the delay is"],
+  ].filter(([n]) => n);
+  const all = found.reduce((sum, [n]) => sum + n, 0);
+  return all ? `${count(all)} ${all === 1 ? "reply" : "replies"} took much longer than usual: ${found.map(([n, says]) => (n < all ? `${count(n)}× ` : "") + says).join("; ")}.` : "";
 }
 
 function upPoint() {
@@ -1449,14 +1535,15 @@ function drawUpCursor() {
   if (!g || !upPlot) return;
   const i = upPoint();
   if (i < 0) { g.replaceChildren(); tip.hidden = true; return; }
-  const { m, ph, W, X, Y } = upPlot, [age, wan, gw, lost, worst] = uptime.points[i], x = X(age);
+  const { m, ph, W, X, Y } = upPlot, [age, wan, gw, lost, worst, isp] = uptime.points[i], x = X(age);
   g.replaceChildren(s("line", { class: "cross", x1: x, x2: x, y1: m.t, y2: m.t + ph }),
     ...(gw === null ? [] : [s("circle", { class: "gw", cx: x, cy: Y(gw), r: 4.5 })]),
+    ...(isp === null ? [] : [s("circle", { class: "isp", cx: x, cy: Y(isp), r: 4.5 })]),
     ...(wan === null ? [] : [s("circle", { class: "wan", cx: x, cy: Y(wan), r: 4.5 })]));
   const when = clock(new Date(uptime.now - age * 1000)), many = uptime.step > 1;
   const line = (k, v, name) => h("div", {}, h("i", { class: "key " + k }), h("b", {}, v === null ? "no answer" : ms(v)), ` ${name}`);
   tip.replaceChildren(...[h("div", { class: "dim" }, many ? `${uptime.step} s mean to ${when}` : when),
-    line("wan", wan, "internet"), line("gw", gw, "router"),
+    line("wan", wan, "internet"), isp === null ? null : line("isp", isp, "provider"), line("gw", gw, "router"),
     many && wan !== null ? h("div", { class: "dim" }, `slowest ${ms(worst)}`) : null,
     many && lost ? h("div", {}, `${lost} without an answer`) : null].filter(Boolean));
   tip.hidden = false;
@@ -1487,13 +1574,13 @@ let refused = "";               // why the last test did not start
 let forgiven = 0;               // the timer that takes that away
 let starting = false;           // asked for a test, no answer yet
 
-const LIMIT_HINT = "about 1.2 GB on a fast line: mind a data limit";
+const LIMIT_HINT = "about 1.2 GB on a fast connection: mind a data limit";
 /// The kinds of test, under the server's names.
 const TESTS = {
   all: { name: "everything", about: `All three, one after the other. About 35 s, ${LIMIT_HINT}.` },
   packets: { name: "packet loss", about: "Many small packets to the internet and to the router. About 7 s, hardly any data." },
   files: { name: "small files", about: "20 downloads and 20 uploads of 100 kB. Up to 10 s, 4 MB." },
-  speed: { name: "speed", about: `Download, then upload, as fast as the line goes. About 18 s, ${LIMIT_HINT}.` },
+  speed: { name: "speed", about: `Download, then upload, as fast as the connection goes. About 18 s, ${LIMIT_HINT}.` },
 };
 const PHASES = {
   connect: "finding the server", latency: "finding the server",
@@ -1509,24 +1596,24 @@ const testing = d => Boolean(d && (d.running || d.phase));
 /// verdict alike. The measure are calls and games, which begin to suffer at
 /// about 1 % of loss, 30 ms of jitter and 100 ms of reply time.
 const LIMITS = {
-  loss: 0.01,          // of the packets, on a quiet line
-  busyLoss: 0.02,      // on a full line, which has to drop some
+  loss: 0.01,          // of the packets, while idle
+  busyLoss: 0.02,      // during a download or upload, when some have to be dropped
   fewest: 3,           // lost packets; one or two are chance, whatever their share
-  elsewhere: 0.25,     // loss at the router below this part of all loss: it happens past the router
+  elsewhere: 0.25,     // loss up to the router below this part of all loss: it happens past the router
   jitter: 30,          // ms
   slow: 100,           // ms of reply time
-  slower: 60,          // ms more than on the quiet line, for a full line to be the reason
+  slower: 60,          // ms more than while idle, for the download or upload to be the reason
   stall: 1000,         // ms for the slowest small file ...
   stallTimes: 5,       // ... if that is also this many times the usual
-  together: 3600000,   // ms; an older quiet line is nothing to compare a full one with
+  together: 3600000,   // ms; older idle numbers are nothing to compare a busy connection with
 };
 const share = q => q.lost / q.sent;
 const lossy = (q, limit) => Boolean(q && q.sent) && q.lost >= LIMITS.fewest && share(q) >= limit;
 const shaky = q => Boolean(q) && q.jitter >= LIMITS.jitter;
 const stalled = f => Boolean(f) && f.worst >= LIMITS.stall && f.worst >= LIMITS.stallTimes * f.ms;
-/// Whether a full line slows the replies down. Without numbers from the quiet
-/// line, what is slow in itself counts.
-const delayed = (q, quiet) => Boolean(q) && q.ms >= LIMITS.slow && !(quiet && quiet.ms > q.ms - LIMITS.slower);
+/// Whether a download or upload slows the replies down. Without idle numbers,
+/// what is slow in itself counts.
+const delayed = (q, idle) => Boolean(q) && q.ms >= LIMITS.slow && !(idle && idle.ms > q.ms - LIMITS.slower);
 
 // Connections are sold in bits, so this does not follow the unit switch.
 const bitParts = v => { const x = scaled(v * 8, RATE.bits); return [digits(x.v), x.name]; };
@@ -1549,12 +1636,13 @@ const measuredAny = o => Boolean(o.packets || o.files_down || o.files_up || o.do
 /// A word for a test that went wrong.
 const wrong = o => !o.error ? "" : measuredAny(o) ? "incomplete" : "failed";
 
-const flagged = ([v, bad]) => bad ? h("span", { class: "flag" }, v) : v;
-const rowName = ([name, t], r) => [r.router ? h("span", { title: "The part of the way inside your home" }, name) : name, t && " ", t && h("small", {}, `from ${stamp(t / 1000)}`)];
+const rowName = ([name, t], r) => [HINTS[r.key] || r.router ? h("span", { title: HINTS[r.key] || WAY.router.what }, name) : name, t && " ", t && h("small", {}, `from ${stamp(t / 1000)}`)];
+
+const HINTS = { idle: "This test sends only small packets: no download, no upload" };
 
 const linesTable = new Table("speed-lines", [
   { title: "when", row: true, value: r => [r.name, r.router ? null : r.old], node: rowName },
-  { title: "speed", num: true, class: "rate", value: r => r.router || r.key === "quiet" ? "" : bits(r.rate) },
+  { title: "speed", num: true, class: "rate", value: r => r.router || r.key === "idle" ? "" : bits(r.rate) },
   { title: "reply time", num: true, class: "whole", value: r => [took(r.q && r.q.ms), r.late], node: flagged },
   { title: "jitter", hint: "How much the reply time changes from one packet to the next", num: true, class: "whole", value: r => [took(r.q && r.q.jitter), r.uneven], node: flagged },
   { title: "packets lost", num: true, value: r => [r.router && r.q.sent && r.q.lost === r.q.sent ? "no answer" : lostOf(r.q), r.lossy], node: flagged },
@@ -1574,13 +1662,13 @@ function whenFull(o) {
   const times = of.map(q => q.ms).filter(v => typeof v === "number");
   return { ms: times.length ? Math.max(...times) : null, sent: sum("sent"), lost: sum("lost") };
 }
-const quietOf = o => o.packets && o.packets.internet;
+const idleOf = o => o.packets && o.packets.internet;
 const speedsTable = new Table("speeds", [
   { title: "when", value: o => `${day(new Date(o.t)).slice(5)} ${clock(new Date(o.t)).slice(0, 5)}` },
   { title: "test", value: o => [testName(o.what), wrong(o), o.error], node: ([name, word, why]) => [h("span", {}, name), word && h("span", { class: "tag bad", title: why }, word)] },
-  { title: "reply time", num: true, value: o => took(quietOf(o) && quietOf(o).ms) },
-  { title: "jitter", num: true, value: o => took(quietOf(o) && quietOf(o).jitter) },
-  { title: "lost", num: true, value: o => lostOf(quietOf(o)) },
+  { title: "reply, idle", num: true, value: o => took(idleOf(o) && idleOf(o).ms) },
+  { title: "jitter, idle", num: true, value: o => took(idleOf(o) && idleOf(o).jitter) },
+  { title: "lost, idle", num: true, value: o => lostOf(idleOf(o)) },
   { title: "download", num: true, value: o => bits(o.down && o.down.rate) },
   { title: "upload", num: true, value: o => bits(o.up && o.up.rate) },
   { title: "reply, busy", num: true, value: o => took(whenFull(o).ms) },
@@ -1593,14 +1681,14 @@ const speedsTable = new Table("speeds", [
 
 /// What the numbers of one test mean, by fixed rules: [how bad, a word for it,
 /// why], for the gravest thing found. Says nothing about what it did not
-/// measure. `before` is an older quiet line { t, v }, only to compare with.
+/// measure. `before` is an older idle result { t, v }, only to compare with.
 function verdict(o, before) {
-  const AT_HOME = "cable, Wi-Fi or the router itself";
+  const toRouter = `the stretch ${WAY.router.name} (${WAY.router.what})`;
   const measured = q => q && q.sent ? q : null;
   const q = measured(o.packets && o.packets.internet);
   const talks = measured(o.packets && o.packets.router);
   const near = talks && talks.lost < talks.sent ? talks : null;    // many routers ignore pings
-  const quiet = q || (before && before.v.internet), quietNear = near || (before && before.v.router);
+  const idle = q || (before && before.v.internet), idleNear = near || (before && before.v.router);
   const full = [["download", o.down], ["upload", o.up]].filter(([, l]) => l && measured(l.internet));
   const all = [q, ...full.map(([, l]) => l.internet)].filter(Boolean);
 
@@ -1609,50 +1697,50 @@ function verdict(o, before) {
   const says = (kind, word, why) => [kind, word, why + notes + (o.error ? " Not everything could be measured." : "")];
 
   if (q && q.lost === q.sent) {
-    return says("bad", "no answer", near ? `None of ${count(q.sent)} packets came back, although the router answers: the line is down past it, or something there blocks them.`
-      : talks ? `None of ${count(q.sent)} packets came back, and the router did not answer either: it may be the ${AT_HOME}, or something blocks them.`
-        : `None of ${count(q.sent)} packets came back: the line is down, or something blocks them.`);
+    return says("bad", "no answer", near ? `None of ${count(q.sent)} packets came back, although the router answers: the fault is past the router, or something there blocks them.`
+      : talks ? `None of ${count(q.sent)} packets came back, and the router did not answer either. That points to ${toRouter}, unless something blocks them.`
+        : `None of ${count(q.sent)} packets came back: the connection is down, or something blocks them.`);
   }
   if (lossy(q, LIMITS.loss)) {
-    if (!near) return says("bad", "packets lost", `${percentLost(q)} of the packets got lost, at home or past it: the router does not answer.`);
+    if (!near) return says("bad", "packets lost", `${percentLost(q)} of the packets got lost. The router does not answer pings, which leaves open whether up to it or past it.`);
     if (lossy(near, LIMITS.loss)) {
-      return says("bad", "loss at home", `${percentLost(near)} of the packets got lost already between this machine and the router: ${AT_HOME}.`
-        + (share(q) >= 2 * share(near) ? ` On the whole way it was ${percentLost(q)}, so more goes missing past it.` : ""));
+      return says("bad", `loss, ${WAY.router.name}`, `${percentLost(near)} of the packets got lost already on ${toRouter}.`
+        + (share(q) >= 2 * share(near) ? ` On the whole way it was ${percentLost(q)}, so more goes missing past the router.` : ""));
     }
-    if (share(near) < LIMITS.elsewhere * share(q)) return says("bad", "loss past the router", `${percentLost(q)} of the packets got lost past the router: in the modem, at the provider or in their network.`);
-    return says("bad", "packets lost", `${percentLost(q)} of the packets got lost. The router missed ${near.lost} of ${count(near.sent)}, which leaves open whether at home or past it.`);
+    if (share(near) < LIMITS.elsewhere * share(q)) return says("bad", "loss past the router", `${percentLost(q)} of the packets got lost past the router: in the modem, at the provider or further out.`);
+    return says("bad", "packets lost", `${percentLost(q)} of the packets got lost. The router missed ${near.lost} of ${count(near.sent)}, which leaves open whether up to the router or past it.`);
   }
   if (shaky(q)) {
     return says("warn", "uneven replies", `The reply time changed by ${took(q.jitter)} from one packet to the next, so calls and games may stutter.`
-      + (shaky(near) ? ` It does so on the way to the router already: ${AT_HOME}.` : ""));
+      + (shaky(near) ? ` It does so already on ${toRouter}.` : ""));
   }
-  if (q && q.ms >= LIMITS.slow) return says("warn", "slow replies", `A reply took ${took(q.ms)} even while the line was quiet, so calls and games may lag.`);
+  if (q && q.ms >= LIMITS.slow) return says("warn", "slow replies", `A reply took ${took(q.ms)} even while idle, so calls and games may lag.`);
 
-  const bad = full.filter(([, l]) => delayed(l.internet, quiet) || lossy(l.internet, LIMITS.busyLoss) || shaky(l.internet));
+  const bad = full.filter(([, l]) => delayed(l.internet, idle) || lossy(l.internet, LIMITS.busyLoss) || shaky(l.internet));
   if (bad.length) {
-    const late = bad.some(([, l]) => delayed(l.internet, quiet)), lost = bad.some(([, l]) => lossy(l.internet, LIMITS.busyLoss));
+    const late = bad.some(([, l]) => delayed(l.internet, idle)), lost = bad.some(([, l]) => lossy(l.internet, LIMITS.busyLoss));
     const facts = bad.map(([name, { internet: x }]) => `during the ${name} ` + [
-      delayed(x, quiet) ? `the reply time ${q ? "rose to" : "was"} ${took(x.ms)}` : shaky(x) ? `the reply time changed by ${took(x.jitter)} from one packet to the next` : "",
+      delayed(x, idle) ? `the reply time ${q ? "rose to" : "was"} ${took(x.ms)}` : shaky(x) ? `the reply time changed by ${took(x.jitter)} from one packet to the next` : "",
       lossy(x, LIMITS.busyLoss) ? `${percentLost(x)} of the packets got lost` : "",
     ].filter(Boolean).join(" and ")).join(", and ");
-    const home = bad.some(([, l]) => delayed(l.router, quietNear) || lossy(l.internet, LIMITS.busyLoss) && lossy(l.router, LIMITS.busyLoss));
+    const home = bad.some(([, l]) => delayed(l.router, idleNear) || lossy(l.internet, LIMITS.busyLoss) && lossy(l.router, LIMITS.busyLoss));
     return says("warn", late ? "slow when busy" : lost ? "loss when busy" : "uneven when busy",
-      `${q ? `Fine while the line was quiet${q.ms ? ` (${took(q.ms)})` : ""}, but ${facts}` : facts[0].toUpperCase() + facts.slice(1)}. `
-      + (late && !q && quiet && quiet.ms ? `On the quiet line it was ${took(quiet.ms)} at ${stamp(before.t / 1000)}. ` : "")
-      + `Calls and games are likely to stutter then${late ? " (bufferbloat)" : ""}.${home ? ` It begins on the way to the router: ${AT_HOME}.` : ""}`);
+      `${q ? `Fine while idle${q.ms ? ` (${took(q.ms)})` : ""}, but ${facts}` : facts[0].toUpperCase() + facts.slice(1)}. `
+      + (late && !q && idle && idle.ms ? `While idle it was ${took(idle.ms)} at ${stamp(before.t / 1000)}. ` : "")
+      + `Calls and games are likely to stutter then${late ? " (bufferbloat)" : ""}.${home ? ` It begins on ${toRouter}.` : ""}`);
   }
   const stuck = [finished(o, o.files_down), finished(o, o.files_up)].find(stalled);
-  if (stuck) return says("warn", "a file got stuck", `Small files usually took ${took(stuck.ms)}, but one took ${took(stuck.worst)}: the line hung for a moment.`);
+  if (stuck) return says("warn", "a file got stuck", `Small files usually took ${took(stuck.ms)}, but one took ${took(stuck.worst)}: the connection hung for a moment.`);
 
   if (o.error && !measuredAny(o)) return ["bad", "failed", "Nothing was measured this time."];
-  if (!all.length) return o.error ? ["warn", "incomplete", "Too little was measured to judge the line."] : says("", "", "Loss and jitter were not measured.");
+  if (!all.length) return o.error ? ["warn", "incomplete", "Too little was measured to judge the connection."] : says("", "", "Loss and jitter were not measured.");
   const add = k => all.reduce((a, x) => a + x[k], 0);
   const lost = add("lost") ? `Only ${count(add("lost"))} of ${count(add("sent"))} packets` : "No packet";
   const during = full.map(([name]) => name).join(" and ");
   return says(o.error ? "warn" : "fine", wrong(o) || "no trouble found",
     !q ? `${lost} got lost and replies stayed quick during the ${during}.`
       : full.length ? `${lost} got lost, and replies were fast enough for calls and games, even during the ${during}.`
-        : `${lost} got lost and replies came evenly on the quiet line.`);
+        : `${lost} got lost and replies came evenly while idle.`);
 }
 
 function drawSpeed() {
@@ -1690,18 +1778,18 @@ function drawSpeed() {
     found[k] = o ? { t: o.t, old: o === last ? null : o.t, v: o[k] } : null;
   }
   $("speed-results").hidden = !running && !Object.values(found).some(Boolean);
-  const quietAt = found.packets, before = quietAt && quietAt.old && last.t - quietAt.t <= LIMITS.together ? quietAt : null;
+  const idleAt = found.packets, before = idleAt && idleAt.old && last.t - idleAt.t <= LIMITS.together ? idleAt : null;
   const line = (key, name, f) => {
     const { internet = null, router = null, rate = null } = f ? f.v : {};
-    const quiet = key !== "quiet" && (last && last.packets || before && before.v) || {};
-    const limit = key === "quiet" ? LIMITS.loss : LIMITS.busyLoss;
+    const idle = key !== "idle" && (last && last.packets || before && before.v) || {};
+    const limit = key === "idle" ? LIMITS.loss : LIMITS.busyLoss;
     // Only the latest test is judged, here as in the verdict.
     const old = f && f.old, lost = !old && lossy(internet, limit);
-    return [{ key, name, old, rate, q: internet, above: Boolean(router), late: !old && delayed(internet, quiet.internet), uneven: !old && shaky(internet), lossy: lost },
+    return [{ key, name, old, rate, q: internet, above: Boolean(router), late: !old && delayed(internet, idle.internet), uneven: !old && shaky(internet), lossy: lost },
       // A router that skips pings but passes everything on is fine.
-      router && { key: key + "-router", name: "to router", router: true, old, q: router, late: !old && delayed(router, quiet.router), uneven: !old && shaky(router), lossy: lost && lossy(router, limit) }];
+      router && { key: key + "-router", name: WAY.router.name, router: true, old, q: router, late: !old && delayed(router, idle.router), uneven: !old && shaky(router), lossy: lost && lossy(router, limit) }];
   };
-  const lines = [...line("quiet", "quiet line", quietAt), ...line("down", "while downloading", found.down), ...line("up", "while uploading", found.up)].filter(Boolean);
+  const lines = [...line("idle", "idle", idleAt), ...line("down", "while downloading", found.down), ...line("up", "while uploading", found.up)].filter(Boolean);
   linesTable.update(lines);
   const files = (key, name, f) => ({ key, name: f ? `${f.v.count} ${name} of ${size(f.v.bytes).replace(" ", "\u00a0")}` : name, old: f && f.old, f: f && f.v, stuck: Boolean(f && !f.old) && stalled(finished(last, f.v)) });
   filesTable.update([files("down", "downloads", found.files_down), files("up", "uploads", found.files_up)]);
@@ -1788,6 +1876,7 @@ const showHours = ownNumber("up-period-own", upHours, upPeriod === "custom", v =
 segmented("up-period", upPeriod, v => { showHours(v === "custom"); upPeriod = v; store("upPeriod", v); drawUptime(); });
 segmented("speed-what", speedWhat, v => { speedWhat = v; store("speedWhat", v); drawSpeed(); });
 $("speed-go").addEventListener("click", runSpeedTest);
+$("hops-more").addEventListener("click", () => { allHops = !allHops; drawUptime(); });
 segmented("usage-by", usageBy, v => { usageBy = v; usageAll = false; store("usageBy", v); drawUsage(); });
 segmented("usage-window", usageWindow, v => { usageWindow = v; store("usageWindow", v); programsPoll.now(); });
 $("usage-filter").addEventListener("input", drawUsage);
@@ -1838,7 +1927,7 @@ networkPoll = new Poller(
   d => { net = d; drawNetwork(); });
 
 uptimePoll = new Poller(
-  () => `api/uptime?window=${upWindow}&hours=${upHours}&tz=${-new Date().getTimezoneOffset()}`,
+  () => `api/uptime?window=${upWindow}&hours=${upHours}&tz=${-new Date().getTimezoneOffset()}${view() === "uptime" && !document.hidden ? "&way=1" : ""}`,
   () => document.hidden ? 5000 : view() === "uptime" ? 1000 : 3000,
   d => { uptime = d; drawUptime(); }, { restless: true });
 speedPoll = new Poller(

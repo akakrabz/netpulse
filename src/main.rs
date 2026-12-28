@@ -17,6 +17,7 @@ mod config;
 mod devices;
 mod geo;
 mod health;
+mod hops;
 mod hostnames;
 mod http;
 mod inspect;
@@ -312,6 +313,7 @@ impl App {
             window.unwrap_or(300),
             hours.unwrap_or(8),
             east.unwrap_or(0),
+            req.param("way").is_some(),
         ))
     }
 
@@ -769,6 +771,7 @@ mod tests {
             ("GET", "/api/traffic?window=60", &[host], "", 200),
             ("GET", "/api/network", &[host], "", 200),
             ("GET", "/api/uptime?window=900", &[host], "", 200),
+            ("GET", "/api/uptime?way=1", &[host], "", 200),
             ("POST", "/api/uptime", &[host, own], "", 405),
             ("GET", "/api/programs", &[host], "", 200),
             ("GET", "/api/programs?window=month", &[host], "", 200),

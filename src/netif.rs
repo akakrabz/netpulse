@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
 
 use crate::arp::Mac;
@@ -235,6 +235,19 @@ impl Way {
         };
         router.map_or(Way::Direct, Way::Router)
     }
+}
+
+/// Whether packets to this address pass the router hidden in a tunnel. They then
+/// leave with another address of this machine than those to the router itself.
+pub fn by_tunnel(to: Ipv4Addr, router: Ipv4Addr) -> bool {
+    let sender = |to: Ipv4Addr| -> Option<IpAddr> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        // Sends nothing, but looks up the route.
+        sock.connect((to, 9)).ok()?;
+        Some(sock.local_addr().ok()?.ip())
+    };
+    let senders = sender(to).zip(sender(router));
+    senders.is_some_and(|(a, b)| a != b)
 }
 
 /// Interfaces that are not like Ethernet: WireGuard, tun, PPP.

@@ -44,8 +44,15 @@ impl Drop for Pings {
     }
 }
 
-/// Whether this ICMP message, of either family, is a ping of ours or its answer.
+/// Whether this ICMP message, of either family, is a ping of ours or its answer,
+/// or the message of a router that one got no further.
 pub fn is_ping(icmp: &[u8]) -> bool {
+    // It ends with that ping, after an IPv4 header.
+    let about = icmp.get(8).map(|b| 8 + 4 * usize::from(b & 0x0f));
+    let icmp = match (icmp.first(), about) {
+        (Some(11), Some(at)) => icmp.get(at..).unwrap_or_default(),
+        _ => icmp,
+    };
     let echo = matches!(icmp.first(), Some(0 | 8 | 128 | 129));
     let mark = icmp.get(8..16).filter(|_| echo);
     mark.is_some_and(|m| lock(&MARKS).iter().any(|(mark, _)| mark == m))
@@ -94,6 +101,13 @@ mod tests {
         }
         assert!(!is_ping(&ping(3, &mark)) && !is_ping(&ping(8, b"another!")));
         assert!(!is_ping(&ping(8, &mark)[..15]) && !is_ping(&[]));
+        let expired = [
+            &[11, 0, 0, 0, 0, 0, 0, 0, 0x45],
+            &[0; 19][..],
+            &ping(8, &mark),
+        ]
+        .concat();
+        assert!(is_ping(&expired) && !is_ping(&expired[..40]) && !is_ping(&expired[..9]));
         // The last answers are still on their way.
         drop(ours);
         assert!(is_ping(&ping(0, &mark)));

@@ -176,8 +176,16 @@
     </div>
 
     <div class="panel" id="up-path-panel">
-      <h2>the way out</h2>
+      <div class="panel-head">
+        <h2>the way out</h2>
+        <button class="quiet" id="hops-more" type="button" aria-controls="hops-box" hidden></button>
+      </div>
       <ol class="path" id="up-path"></ol>
+      <p class="dim note" id="way-note"></p>
+      <div id="hops-box" hidden>
+        <div class="scroll"><table id="hops"><thead><tr></tr></thead><tbody></tbody></table></div>
+        <p class="dim note" id="hops-note"></p>
+      </div>
     </div>
 
     <div class="panel" id="speed">
@@ -216,13 +224,14 @@
           <button data-v="21600">6 hours</button><button data-v="own">other</button>
         </div>
         <label class="own" id="up-window-own" hidden><input type="number" min="1" max="480" step="1" inputmode="numeric" aria-label="Minutes of reply times to show"> min</label>
-        <div class="legend"><span><i class="key wan"></i>internet</span><span><i class="key gw"></i>router</span><span><i class="key lost"></i>no answer</span></div>
+        <div class="legend"><span><i class="key wan"></i>internet</span><span><i class="key isp"></i>provider</span><span><i class="key gw"></i>router</span><span><i class="key lost"></i>no answer</span></div>
       </div>
       <div class="chart-wrap">
         <svg id="up-chart" class="chart" role="img" tabindex="0"></svg>
         <div id="up-tip" class="tip" hidden></div>
       </div>
       <p class="dim note" id="up-replies"></p>
+      <p class="note" id="up-slow"></p>
     </div>
 
     <div class="panel" id="up-outages-panel">
